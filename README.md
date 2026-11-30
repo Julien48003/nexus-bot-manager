@@ -370,11 +370,23 @@ config** in Settings > MCP displays (and copies) a ready-to-paste
 `mcpServers` snippet containing the endpoint and token.
 
 Only bots with **Expose on MCP** enabled (bot customization page) are visible
-to bot-scoped tools. Available tools include `list_bots`, `get_bot`,
-`create_bot`, `start_bot`, `stop_bot`, `restart_bot`, `get_bot_logs`,
-`list_files`, `read_file`, `write_file`, `create_path`, `delete_path`,
-`rename_path`, `move_path`, `get_bot_env`, `update_bot_env`, `list_packages`,
-`install_package`, `remove_package` and `set_bot_mcp_exposure`.
+to bot-scoped tools. Available bot tools include `list_bots`, `get_bot`,
+`create_bot`, `update_bot`, `set_bot_notes`, `start_bot`, `stop_bot`,
+`restart_bot`, `get_bot_logs`, `list_files`, `read_file`, `search_files`,
+`write_file`, `edit_file`, `create_path`, `delete_path`, `rename_path`,
+`move_path`, `check_bot_syntax`, `apply_bot_code`, `get_bot_env`,
+`update_bot_env`, `list_packages`, `install_package`, `remove_package`,
+`set_bot_mcp_exposure` and the snapshot tools.
+
+A coding agent can work end to end: `read_file` and `search_files` to inspect
+the code, `edit_file` for a targeted replacement (or `write_file` for a whole
+file), `check_bot_syntax` to catch a parse error, then `restart_bot`.
+`apply_bot_code` bundles this for multi-file changes: it writes up to 20
+files, creates a safety snapshot, runs `node --check` on every changed
+JavaScript file, restarts the bot, waits for PM2 to report `online`, and
+restores the previous files if writing, parsing or starting fails. Set
+`restart: false` to deploy without restarting; restarting requires the
+bot-control scope.
 
 The MCP token is as powerful as the panel administrator for the exposed bots.
 Rotate it in Settings > MCP if it leaks. Requests must use the panel's own

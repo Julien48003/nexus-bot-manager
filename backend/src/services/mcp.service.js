@@ -145,6 +145,40 @@ async function botWithStatus(bot) {
   return { ...publicBot(bot), pm2: await pm2View(bot) };
 }
 
+// -- Code-editing helpers ----------------------------------
+const SEARCH_SKIP_DIRS = new Set(['node_modules', '.git']);
+const SEARCH_MAX_FILE_BYTES = 512 * 1024;
+const SEARCH_MAX_FILES = 2000;
+
+function countOccurrences(haystack, needle) {
+  if (!needle) return 0;
+  let count = 0;
+  let index = 0;
+  while ((index = haystack.indexOf(needle, index)) !== -1) {
+    count++;
+    index += needle.length;
+  }
+  return count;
+}
+
+/**
+ * Parse a JavaScript file with `node --check`. This never executes the file:
+ * it only lets an agent catch a syntax error before restarting a bot.
+ */
+function checkNodeSyntax(filePath) {
+  try {
+    execFileSync(process.execPath, ['--check', filePath], {
+      timeout: 15000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      encoding: 'utf8'
+    });
+    return { ok: true };
+  } catch (e) {
+    const detail = [e.stderr, e.stdout, e.message].filter(Boolean).join('\n');
+    return { ok: false, error: redactSecrets(sanitizeLogText(detail)).slice(0, 2000) };
+  }
+}
+
 // -- Server factory ----------------------------------------
 function buildServer() {
   const version = versionSvc.loadLocal().version;
@@ -354,6 +388,86 @@ function buildServer() {
     });
   });
 
+  register('files_read', 'search_files', {
+    title: 'Search bot files',
+    description: 'Search the text files of an exposed bot under a folder. Skips node_modules, .git, .env and binary files; returns the file, line number and a redacted excerpt.',
+    inputSchema: z.object({
+      bot: z.string(),
+      query: z.string().min(1).max(200),
+      path: z.string().optional(),
+      caseSensitive: z.boolean().optional(),
+      maxResults: z.number().int().min(1).max(200).optional()
+    }),
+    annotations: { readOnlyHint: true }
+  }, async ({ bot: name, query, path: rel = '', caseSensitive = false, maxResults = 50 }) => {
+    const bot = requireExposed(name);
+    const root = resolveDir(bot.name, rel || '');
+    if (root.forbidden) throw new Error('Access denied');
+    if (root.missing) throw new Error('Folder not found');
+    const needle = caseSensitive ? query : query.toLowerCase();
+    const results = [];
+    let scanned = 0;
+    const walk = dir => {
+      if (results.length >= maxResults || scanned >= SEARCH_MAX_FILES) return;
+      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (results.length >= maxResults || scanned >= SEARCH_MAX_FILES) return;
+        if (SEARCH_SKIP_DIRS.has(entry.name) || entry.name === '.env' || entry.name.startsWith('.env.')) continue;
+        const full = path.join(dir, entry.name);
+        let stat;
+        try { stat = fs.lstatSync(full); } catch (_) { continue; }
+        if (stat.isSymbolicLink()) continue;
+        if (stat.isDirectory()) { walk(full); continue; }
+        if (!stat.isFile() || stat.size === 0 || stat.size > SEARCH_MAX_FILE_BYTES) continue;
+        let content;
+        try { content = fs.readFileSync(full, 'utf8'); } catch (_) { continue; }
+        if (content.includes('\u0000')) continue;
+        scanned++;
+        const lines = content.split(/\r?\n/);
+        for (let i = 0; i < lines.length && results.length < maxResults; i++) {
+          const haystack = caseSensitive ? lines[i] : lines[i].toLowerCase();
+          if (!haystack.includes(needle)) continue;
+          results.push({
+            path: path.relative(root.bPath, full).replace(/\\/g, '/'),
+            line: i + 1,
+            text: redactSecrets(lines[i].trim()).slice(0, 200)
+          });
+        }
+      }
+    };
+    walk(root.dir);
+    return textResult({
+      bot: bot.name,
+      query,
+      root: root.rel,
+      scanned,
+      truncated: results.length >= maxResults || scanned >= SEARCH_MAX_FILES,
+      results
+    });
+  });
+
+  register('files_read', 'check_bot_syntax', {
+    title: 'Check bot JavaScript syntax',
+    description: 'Parse a .js/.mjs/.cjs file of an exposed bot with node --check. Nothing is executed. Defaults to the bot startup file.',
+    inputSchema: z.object({ bot: z.string(), path: z.string().optional() }),
+    annotations: { readOnlyHint: true }
+  }, async ({ bot: name, path: rel }) => {
+    const bot = requireExposed(name);
+    const target = rel || bot.startup_file || 'index.js';
+    if (!/\.(js|mjs|cjs)$/i.test(target)) throw new Error('Only .js, .mjs and .cjs files can be checked');
+    const filePath = resolveFile(bot.name, target);
+    if (!filePath) throw new Error('Access denied or unsupported file type');
+    const stat = fs.lstatSync(filePath);
+    if (stat.isSymbolicLink() || !stat.isFile()) throw new Error('Not a regular file');
+    const result = checkNodeSyntax(filePath);
+    return textResult({
+      bot: bot.name,
+      path: toRelative(bot.name, target),
+      ok: result.ok,
+      error: result.ok ? null : result.error
+    });
+  });
+
   register('files_write', 'write_file', {
     title: 'Write a bot file',
     description: 'Create or replace a UTF-8 text file in an exposed bot (max 2 MB). The bot must be restarted to apply code changes.',
@@ -367,6 +481,197 @@ function buildServer() {
     fsService.writeFile(filePath, content);
     getDb().logActivity({ action: 'file_saved', bot_name: bot.name, user: 'mcp', details: toRelative(bot.name, rel) });
     return textResult({ bot: bot.name, path: toRelative(bot.name, rel), saved: true });
+  });
+
+  register('files_write', 'edit_file', {
+    title: 'Edit a bot file',
+    description: 'Replace an exact snippet in an existing UTF-8 file of an exposed bot. Fails when the snippet is missing or ambiguous unless replaceAll is true. Restart the bot afterwards to apply code changes.',
+    inputSchema: z.object({
+      bot: z.string(),
+      path: z.string(),
+      find: z.string().min(1).max(100000),
+      replace: z.string().max(200000),
+      replaceAll: z.boolean().optional()
+    }),
+    annotations: { destructiveHint: true }
+  }, async ({ bot: name, path: rel, find, replace, replaceAll = false }) => {
+    const bot = requireExposed(name);
+    if (find === replace) throw new Error('find and replace are identical');
+    const filePath = resolveFile(bot.name, rel);
+    if (!filePath) throw new Error('Access denied or unsupported file type');
+    const stat = fs.lstatSync(filePath);
+    if (stat.isSymbolicLink() || !stat.isFile()) throw new Error('Not a regular file');
+    if (stat.size > 2 * 1024 * 1024) throw new Error('File is larger than 2 MB');
+    const before = fs.readFileSync(filePath, 'utf8');
+    const matches = countOccurrences(before, find);
+    if (matches === 0) throw new Error('Snippet not found: read the file first and use its exact text');
+    if (!replaceAll && matches > 1) {
+      throw new Error(`Snippet appears ${matches} times: use a longer snippet or set replaceAll=true`);
+    }
+    const after = replaceAll ? before.split(find).join(replace) : before.replace(find, replace);
+    if (Buffer.byteLength(after, 'utf8') > 2 * 1024 * 1024) throw new Error('Result is larger than 2 MB');
+    fsService.writeFile(filePath, after);
+    const relPath = toRelative(bot.name, rel);
+    getDb().logActivity({
+      action: 'file_saved', bot_name: bot.name, user: 'mcp',
+      details: `${relPath} (${matches} replacement${matches > 1 ? 's' : ''})`
+    });
+    return textResult({
+      bot: bot.name,
+      path: relPath,
+      replacements: matches,
+      size: Buffer.byteLength(after, 'utf8'),
+      restartRequired: /\.(js|mjs|cjs|json)$/i.test(relPath)
+    });
+  });
+
+  register('files_write', 'apply_bot_code', {
+    title: 'Apply bot code changes',
+    description: 'Write up to 20 files in one call, create a safety snapshot, verify JavaScript syntax, restart the bot by default and restore the previous files if anything fails. The reliable way to let an agent deploy code.',
+    inputSchema: z.object({
+      bot: z.string(),
+      files: z.array(z.object({
+        path: z.string(),
+        content: z.string().max(2 * 1024 * 1024)
+      })).min(1).max(20),
+      restart: z.boolean().optional(),
+      verifySyntax: z.boolean().optional(),
+      snapshot: z.boolean().optional()
+    }),
+    annotations: { destructiveHint: true }
+  }, async ({ bot: name, files, restart = true, verifySyntax = true, snapshot = true }) => {
+    const bot = requireExposed(name);
+    if (restart && scopes.bots_write !== true) {
+      throw new Error('Restarting requires the bots_write scope; call again with restart=false and use restart_bot separately');
+    }
+    const seen = new Set();
+    let totalBytes = 0;
+    const targets = files.map(file => {
+      const rel = String(file.path || '');
+      if (seen.has(rel)) throw new Error(`Duplicate file path: ${rel}`);
+      seen.add(rel);
+      const filePath = resolveFile(bot.name, rel);
+      if (!filePath) throw new Error(`Access denied or unsupported file type: ${rel}`);
+      const content = String(file.content || '');
+      const bytes = Buffer.byteLength(content, 'utf8');
+      if (bytes > 2 * 1024 * 1024) throw new Error(`Content is larger than 2 MB: ${rel}`);
+      totalBytes += bytes;
+      if (totalBytes > 8 * 1024 * 1024) throw new Error('Total content is larger than 8 MB');
+      const exists = fs.existsSync(filePath);
+      if (exists) {
+        const stat = fs.lstatSync(filePath);
+        if (stat.isSymbolicLink() || !stat.isFile()) throw new Error(`Not a regular file: ${rel}`);
+        if (stat.size > 2 * 1024 * 1024) throw new Error(`Existing file is larger than 2 MB: ${rel}`);
+      }
+      return {
+        rel: toRelative(bot.name, rel),
+        filePath,
+        content,
+        exists,
+        before: exists ? fs.readFileSync(filePath, 'utf8') : null
+      };
+    });
+
+    let safety = null;
+    let snapshotError = null;
+    if (snapshot) {
+      try {
+        const shot = await snapshotService.createSnapshot({
+          botName: bot.name,
+          label: 'MCP: before code update',
+          user: 'mcp'
+        });
+        safety = { id: shot.id, label: shot.label };
+      } catch (e) {
+        snapshotError = e.message;
+      }
+    }
+
+    const restore = () => {
+      for (const target of targets) {
+        try {
+          if (target.exists) fsService.writeFile(target.filePath, target.before);
+          else fs.unlinkSync(target.filePath);
+        } catch (_) {}
+      }
+    };
+
+    let restartAttempted = false;
+    try {
+      for (const target of targets) fsService.writeFile(target.filePath, target.content);
+
+      let syntaxChecked = 0;
+      if (verifySyntax) {
+        for (const target of targets) {
+          if (!/\.(js|mjs|cjs)$/i.test(target.filePath)) continue;
+          const syntax = checkNodeSyntax(target.filePath);
+          syntaxChecked++;
+          if (!syntax.ok) throw new Error(`Syntax error in ${target.rel}: ${syntax.error}`);
+        }
+      }
+
+      const entry = bot.startup_file || 'index.js';
+      const botDir = fsService.botPath(bot.name);
+      if (restart && !fs.existsSync(path.join(botDir, entry))) {
+        throw new Error(`Startup file "${entry}" not found after the changes`);
+      }
+
+      let pm2 = await pm2View(bot);
+      if (restart) {
+        restartAttempted = true;
+        try { await pm2Service.restart(bot.name); }
+        catch (_) {
+          await pm2Service.start(bot.name, botDir, {
+            script: entry,
+            maxMemory: bot.memory_limit,
+            cronRestart: bot.restart_cron
+          });
+        }
+        const deadline = Date.now() + 20000;
+        while (Date.now() < deadline) {
+          pm2 = await pm2View(bot);
+          if (pm2 && pm2.status === 'online') break;
+          if (pm2 && (pm2.status === 'errored' || pm2.status === 'stopped')) break;
+          await new Promise(resolve => setTimeout(resolve, 500));
+        }
+        if (!pm2 || pm2.status !== 'online') {
+          let logs = null;
+          try { logs = await pm2Service.getLogs(bot.name, 30); } catch (_) {}
+          const tail = logs
+            ? [...(logs.err || []), ...(logs.out || [])].slice(-15).map(redactSecrets).join('\n')
+            : '';
+          throw new Error(`The bot did not come online; files are restored.${tail ? `\n${tail}` : ''}`);
+        }
+        getDb().updateBot(bot.name, { last_started: new Date().toISOString() });
+      }
+
+      getDb().logActivity({
+        action: 'bot_code_updated',
+        bot_name: bot.name,
+        user: 'mcp',
+        details: `${targets.length} file(s)${restart ? ', restarted' : ''}`
+      });
+
+      return textResult({
+        bot: bot.name,
+        files: targets.map(target => ({
+          path: target.rel,
+          bytes: Buffer.byteLength(target.content, 'utf8'),
+          action: target.exists ? 'updated' : 'created'
+        })),
+        syntaxChecked,
+        snapshot: safety,
+        snapshotError,
+        restarted: restart === true,
+        pm2
+      });
+    } catch (e) {
+      restore();
+      if (restartAttempted) {
+        try { await pm2Service.restart(bot.name); } catch (_) {}
+      }
+      throw e;
+    }
   });
 
   register('files_write', 'create_path', {

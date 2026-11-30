@@ -1146,6 +1146,10 @@ test('MCP: endpoint is opt-in, token-protected and lists only exposed bots', asy
   assert.match(toolsText, /"get_bot_logs"/);
   assert.match(toolsText, /"update_bot"/, 'bot customization is available');
   assert.match(toolsText, /"list_bot_snapshots"/, 'snapshot read tools follow their scope');
+  assert.match(toolsText, /"search_files"/, 'agents can search bot code');
+  assert.match(toolsText, /"edit_file"/, 'agents can edit a snippet');
+  assert.match(toolsText, /"check_bot_syntax"/, 'agents can validate code before restarting');
+  assert.match(toolsText, /"apply_bot_code"/, 'agents can deploy several files at once');
   assert.doesNotMatch(toolsText, /"list_users"/, 'account tools are disabled by default');
 
   const scopesOn = await api('PATCH', '/api/system/settings', {
@@ -1174,6 +1178,55 @@ test('MCP: endpoint is opt-in, token-protected and lists only exposed bots', asy
   const listed = JSON.parse(payload.result.content[0].text);
   assert.ok(listed.bots.some(b => b.name === 'alphabot' && b.mcpExposed === true));
   assert.ok(listed.bots.every(b => b.mcpExposed === true), 'hidden bots are not listed');
+
+  // Coding-agent workflow: apply files, edit a snippet, validate, search.
+  const mcpCall = async (name, args) => {
+    const res = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', ...auth },
+      body: JSON.stringify({
+        jsonrpc: '2.0', id: 3, method: 'tools/call',
+        params: { name, arguments: args }
+      })
+    });
+    const text = await res.text();
+    const line = text.split('\n').find(l => l.startsWith('data: '));
+    assert.ok(line, `MCP ${name} answers with an SSE data event`);
+    const result = JSON.parse(line.slice(6));
+    assert.ok(!result.error, `MCP ${name} failed: ${result.error && result.error.message}`);
+    assert.ok(!result.result.isError,
+      `MCP ${name} returned a tool error: ${result.result.content && result.result.content[0] && result.result.content[0].text}`);
+    return JSON.parse(result.result.content[0].text);
+  };
+
+  const applied = await mcpCall('apply_bot_code', {
+    bot: 'alphabot',
+    files: [{ path: 'mcp-agent-code.js', content: 'module.exports = 41;\n' }],
+    restart: false,
+    snapshot: false
+  });
+  assert.ok(applied.files.some(f => f.path === 'mcp-agent-code.js' && f.action === 'created'));
+  assert.strictEqual(applied.syntaxChecked, 1);
+
+  const edited = await mcpCall('edit_file', {
+    bot: 'alphabot', path: 'mcp-agent-code.js', find: '41', replace: '42'
+  });
+  assert.strictEqual(edited.replacements, 1);
+
+  const syntax = await mcpCall('check_bot_syntax', { bot: 'alphabot', path: 'mcp-agent-code.js' });
+  assert.strictEqual(syntax.ok, true);
+
+  const search = await mcpCall('search_files', {
+    bot: 'alphabot', query: 'module.exports = 42', path: ''
+  });
+  assert.ok(search.results.some(r => r.path === 'mcp-agent-code.js' && r.line === 1));
+
+  await mcpCall('write_file', { bot: 'alphabot', path: 'mcp-broken.js', content: 'function (\n' });
+  const brokenSyntax = await mcpCall('check_bot_syntax', { bot: 'alphabot', path: 'mcp-broken.js' });
+  assert.strictEqual(brokenSyntax.ok, false, 'a syntax error is reported before restarting');
+
+  await mcpCall('delete_path', { bot: 'alphabot', path: 'mcp-agent-code.js' });
+  await mcpCall('delete_path', { bot: 'alphabot', path: 'mcp-broken.js' });
 });
 
 test('SYSTEM: templates are listed and can be fetched individually', async () => {
